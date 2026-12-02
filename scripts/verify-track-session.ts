@@ -1,0 +1,54 @@
+import {tutorialControllers} from './tutorial-controllers';
+import assert from 'node:assert/strict';
+import { io, Socket } from 'socket.io-client';
+const url=process.env.TEST_URL || 'http://localhost:3001';
+const clients:Socket[]=[];
+const sleep=(ms:number)=>new Promise(r=>setTimeout(r,ms));
+const once=(s:Socket,event:string,timeout=3000):Promise<any>=>new Promise((resolve,reject)=>{const t=setTimeout(()=>reject(new Error(`Timeout ${event}`)),timeout);s.once(event,p=>{clearTimeout(t);resolve(p);});});
+async function connect(){const s=io(url,{transports:['websocket'],forceNew:true});clients.push(s);await once(s,'connect');return s;}
+async function main(){
+ const tv=await connect();const tutorials=tutorialControllers(tv);let p=once(tv,'host:created');tv.emit('host:create');const {roomCode}=await p;
+ const host=await connect();p=once(host,'player:joined');host.emit('player:join',{roomCode,nickname:'HOST'});await p;
+ const guest=await connect();p=once(guest,'player:joined');guest.emit('player:join',{roomCode,nickname:'GUEST'});await p;
+ let state:any;tv.on('room:track_update',s=>state=s);
+ p=once(tv,'game:launched');host.emit('host:launch_game',{gameId:'DRIFT_GP'});await p;await sleep(30);
+ guest.emit('host:select_track',{trackId:'sunshine'});await sleep(80);assert.equal(state.selectedTrackId,'track-1');
+ host.emit('host:select_track',{trackId:'__proto__'});await sleep(80);assert.equal(state.selectedTrackId,'track-1');
+ p=once(tv,'room:track_update');host.emit('host:select_track',{trackId:'sunshine'});await p;assert.equal(state.selectedTrackId,'sunshine');
+ const late=await connect();p=once(late,'player:joined');late.emit('player:join',{roomCode,nickname:'LATE'});const joined=await p;assert.equal(joined.selectedTrackId,'sunshine');
+ await tutorials(host,guest,late);
+ let prematureFinishes=0;host.on('race:finished',()=>prematureFinishes++);
+ tv.emit('host:race_finished',{podium:[{playerId:host.id}]});await sleep(60);assert.equal(prematureFinishes,0,'Warm-up cannot award trophies');
+ host.emit('race:driver_ready',{ready:true,revision:state.trackRevision-1});await sleep(40);assert(!state.drivers.find((p:any)=>p.id===host.id).ready);
+ const confirm=async(sockets:Socket[])=>{await tutorials(...sockets);for(const s of sockets){p=once(tv,'room:track_update');s.emit('race:driver_ready',{ready:true,revision:state.trackRevision});await p;}};
+ p=once(tv,'room:track_update');host.emit('host:start_race');await p;assert(!state.trackLoading,'Unready controllers block race start');
+ await confirm([host,guest,late]);
+ p=once(tv,'room:track_update');host.emit('host:start_race');await p;assert(state.trackLoading);
+ const during=await connect();p=once(during,'player:joined');during.emit('player:join',{roomCode,nickname:'LOADING'});await p;assert(!state.trackLoading,'Late join cancels start for warm-up');
+ await confirm([host,guest,late,during]);p=once(tv,'room:track_update');host.emit('host:start_race');await p;
+ let countdown=0;tv.on('race:countdown_start',()=>countdown++);
+ const ready=()=>({trackId:state.selectedTrackId,revision:state.trackRevision});
+ tv.emit('race:scene_ready',ready());host.emit('race:scene_ready',ready());guest.emit('race:scene_ready',{...ready(),revision:0});await sleep(80);assert.equal(countdown,0);
+ guest.emit('race:scene_ready',ready());await sleep(80);assert.equal(countdown,0);
+ during.emit('race:scene_ready',ready());
+ p=once(tv,'race:countdown_start');late.disconnect();await p;assert.equal(countdown,1);
+ // Simulate the authoritative TV finishing the round, then replay through readiness.
+ tv.emit('host:race_finished',{podium:[{playerId:host.id}]});await sleep(50);
+ tv.emit('host:race_finished',{podium:[{playerId:host.id}]});await sleep(50);
+ let session=once(host,'room:session_update');tv.emit('host:set_transmission_mode',{transmissionMode:'auto'});const scores=await session;assert.equal(scores.sessionScores[host.id!],10);
+ p=once(tv,'room:track_update');host.emit('host:replay_race');await p;assert(!state.trackLoading);assert(state.drivers.every((p:any)=>!p.ready));
+ await confirm([host,guest,during]);p=once(tv,'room:track_update');host.emit('host:start_race');await p;
+ const rev=state.trackRevision;
+ for(const s of [tv,host,guest,during])s.emit('race:scene_ready',ready());await sleep(80);assert.equal(countdown,2);
+ p=once(tv,'race:reset');host.emit('host:reset_race');await p;assert.equal(state.raceState,'lobby');assert(state.trackRevision>rev);
+ p=once(tv,'room:track_update');host.emit('host:select_track',{trackId:'track-1'});await p;assert.equal(state.selectedTrackId,'track-1');
+ await confirm([host,guest,during]);
+ p=once(tv,'room:track_update');host.emit('host:start_race');await p;
+ p=once(tv,'room:track_update');guest.emit('race:scene_ready',{...ready(),failed:true});await p;assert(!state.trackLoading && state.trackMessage.includes('failed'));
+ p=once(tv,'room:track_update');host.emit('host:start_race');await p;
+ p=once(tv,'room:track_update',22000);await p;assert(!state.trackLoading && state.trackMessage.includes('20 seconds'));
+ p=once(tv,'game:return_plaza');host.emit('host:return_plaza');await p;
+ await sleep(100);p=new Promise((resolve,reject)=>{const timeout=setTimeout(()=>reject(Error('Crown did not transfer after grace')),35000);const listener=(s:any)=>{if(s.hostPlayerId===guest.id){clearTimeout(timeout);guest.off('room:session_update',listener);resolve(s);}};guest.on('room:session_update',listener);});host.disconnect();const transferred=await p;assert.equal(transferred.hostPlayerId,guest.id);assert.equal(transferred.activeGame,null);
+ console.log('PASS: authority, invalid IDs, both tracks, late join, stale readiness, disconnect, replay, change track, failure, 20s timeout, Plaza, crown transfer');
+}
+main().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>clients.forEach(s=>s.disconnect()));

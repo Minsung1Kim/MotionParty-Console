@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import {GameFeedback} from '../src/lib/gameFeedback';
+import type {WorldStatePacket} from '../src/lib/types';
+const detector=new GameFeedback();
+const base={activeGame:'DRIFT_GP',trackRevision:1,players:[{id:'p',driftCharge:0,boosting:false,finished:false}]} as unknown as WorldStatePacket;
+assert.deepEqual(detector.sample(base,'p'),[]);
+const charge=structuredClone(base);charge.players[0].driftCharge=1;
+assert.equal(detector.sample(charge,'p')[0].sound,'charge');
+assert.deepEqual(detector.sample(charge,'p'),[],'Snapshots must not repeat feedback');
+const boost=structuredClone(charge);boost.players[0].boosting=true;
+assert.equal(detector.sample(boost,'p')[0].sound,'boost');
+detector.reset();assert.deepEqual(detector.sample(boost,'p'),[],'Reconnect must not replay old events');
+const nextRound=structuredClone(base);nextRound.trackRevision=2;nextRound.players[0].finished=true;
+assert.deepEqual(detector.sample(nextRound,'p'),[],'Revision changes establish a fresh baseline');
+console.log('PASS feedback edge triggers, snapshot deduplication, reconnect and round baselines');

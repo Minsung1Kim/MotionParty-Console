@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import { advanceTutorial, beginTutorial, endTutorial, syncTutorial, tutorialReady } from '../src/game/tutorial';
+import { CARTRIDGE_LIST } from '../src/lib/games';
+import { lessons, type TutorialState } from '../src/lib/tutorial';
+import type { RoomState } from '../src/lib/types';
+
+for (const game of CARTRIDGE_LIST.filter(g=>g.active && g.id!=='PARTY_TOURNEY')) {
+  const room={activeGame:game.id,players:{}} as RoomState;
+  let snapshot:TutorialState;
+  const broadcast=(_room:RoomState,_event:string,payload?:unknown)=>{snapshot=payload as TutorialState;};
+  beginTutorial(room,broadcast);
+  assert(!tutorialReady(room));
+  const join=(id:string)=>{room.players[id]={id,name:id,number:1,connected:true,color:'white',colorName:'WHITE'};};
+  const advance=(id:string,step:number,revision=snapshot.revision)=>advanceTutorial(room,id,{revision,step},broadcast);
+  const count=lessons[game.id].length;
+  join('host');join('guest');
+  advance('host',count);
+  syncTutorial(room,broadcast);
+  assert.equal(snapshot!.players[0].step,0,'Out-of-order ready cannot skip the lessons');
+  const complete=(id:string)=>{for(let step=0;step<=count;step++)advance(id,step);};
+  complete('host');
+  assert(!tutorialReady(room),'The first player must wait for the second');
+  for(let step=0;step<count;step++)advance('guest',step);
+  assert(!tutorialReady(room),'Completing the final lesson still requires a ready confirmation');
+  advance('guest',count);
+  assert(tutorialReady(room));
+  join('late');
+  assert(!tutorialReady(room));
+  room.players.late.connected=false;
+  assert(tutorialReady(room));
+  room.players.late.connected=true;
+  assert(!tutorialReady(room));
+  complete('late');
+  const old=snapshot!.revision;
+  endTutorial(room,broadcast);
+  beginTutorial(room,broadcast);
+  advance('guest',0,old);
+  assert(snapshot!.players.every(p=>p.step===0&&!p.ready),'Prior-round inputs must not carry into replay');
+}
+console.log('PASS every cartridge requires ordered lessons, explicit readiness and all connected controllers');

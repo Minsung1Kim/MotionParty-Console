@@ -1,0 +1,28 @@
+name: Console checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm run build
+      - run: npm run test:bowling && npm run test:archery && npm run test:smash && npm run test:tilt
+      - name: Test connected rooms
+        run: |
+          npm start > "$RUNNER_TEMP/motionparty.log" 2>&1 &
+          for attempt in {1..60}; do
+            if curl -fsS http://localhost:3000/ >/dev/null; then break; fi
+            sleep 1
+          done
+          npm run test:room-modes
